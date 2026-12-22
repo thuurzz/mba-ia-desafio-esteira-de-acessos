@@ -1,0 +1,79 @@
+schema: spec-driven
+
+context: |
+  # Projeto: Esteira de acessos da Nimbus (desafio MBA IA — Full Cycle)
+
+  ## Objetivo
+  Construir com Google ADK uma API Python que transforma um pedido de RH em texto
+  livre (admissão/desligamento) nos acessos exatos previstos pela política,
+  criados uma única vez, com aprovação humana para o que é sensível. Entrega num
+  fork público do repo base `devfullcycle/mba-ia-desafio-esteira-de-acessos`.
+
+  ## Stack obrigatória
+  - Python 3.12+ gerenciado por `uv` (o `pyproject.toml` já existe; adicionar deps nele).
+  - Google ADK série 2, versão 2.2.0 ou mais nova, com versão EXATA fixada (`==`).
+  - Modelos Gemini (Google AI Studio), chave no `.env` (fora do git), `.env.example` versionado sem segredo.
+  - FastAPI + uvicorn para a API (já são deps do projeto).
+  - Persistência do pedido/trilha: **SQLite via stdlib** (`sqlite3`), arquivo local (decisão do Arthur). Sem dependência extra.
+
+  ## Restrições duras (o avaliador lê)
+  - As pastas `dados/`, `nimbus/` e `testes/` NÃO podem ser alteradas.
+  - O código da solução NÃO importa nada de `nimbus/` — aquele pacote é o mundo externo (sistemas simulados + estado + verificador), não biblioteca.
+  - A lista de acessos é calculada EM CÓDIGO a partir de `dados/politica.json` (a política decide, o modelo NÃO escolhe acesso).
+  - O diretório é consultado PELO MCP (`http://localhost:8765/mcp`, ferramentas `listar_times`, `consultar_time`, `listar_cargos`, `consultar_colaborador`), nunca lendo `dados/diretorio.json` direto.
+  - A API responde em `http://localhost:8000` e sobe com um comando documentado no README.
+  - Nenhuma chave de API versionada.
+
+  ## O mundo externo (já implementado em nimbus/, só leitura para nós)
+  - Sistemas simulados em `http://localhost:8100` (sobem com `uv run nimbus-sistemas`):
+    - E-mail: `POST /email/contas` 201/409 (duplicado); `DELETE /email/contas/{email}` 204/404; `GET /email/contas`.
+    - GitHub: `PUT /github/times/{time}/membros/{email}` 200 com `ja_era_membro`; `DELETE` 204; `GET` lista.
+    - Chat: `POST /chat/canais/{canal}/membros` duplica, aceita header `Idempotency-Key` (retry devolve 200 com o registro anterior); `DELETE` remove todos do email; `GET` lista (inclusive repetidos).
+    - Nuvem: `POST /nuvem/papeis` duplica e NÃO tem chave de idempotência; `GET /nuvem/papeis?email=...` lista; `DELETE /nuvem/papeis/{id}` remove uma.
+  - Rotas admin em 8100: `POST /admin/reset`, `POST /admin/falhas` (modos `indisponivel`=503 sem efeito, `grava_e_falha`=aplica efeito e responde 504, `lento`, `nenhum`; valem para ESCRITAS inclusive remoção, não afetam consultas), `GET /admin/registro`, `GET /admin/estado?email=...`.
+  - Verificador: `uv run nimbus-verificar --pessoa <email> [--time X --cargo Y --nivel Z | --desligado | --sem-sensiveis]` — exit 0 se conforme.
+  - Cada escrita demora ~800 ms de propósito (para enxergar paralelismo no registro).
+
+  ## Domínio (dados)
+  - `dados/politica.json` (soma de 3 blocos):
+    - `todos`: email + canais `[geral, avisos]` + nuvem `[leitura-basica]`.
+    - `por_time`: pagamentos→[pagamentos]/[pagamentos]/[pagamentos-leitura]; risco→[risco]/[risco]/[risco-leitura]; plataforma→[plataforma, infraestrutura]/[plataforma]/[infra-leitura]; dados→[dados]/[dados]/[dados-leitura]. (ordem: times_github/canais/papeis_nuvem)
+    - `por_nivel`: junior={}, pleno={deploy-homolog}, senior={deploy-homolog, deploy-producao}.
+    - `sensiveis`: times_github=[infraestrutura], papeis_nuvem=[deploy-producao].
+  - `dados/diretorio.json`: 4 times (pagamentos=Helena Braga, risco=Otávio Lins, plataforma=Sofia Arantes, dados=Caio Ferraz), 3 cargos (engenheiro-de-software, engenheiro-de-dados, analista-de-produto), 3 níveis (junior/pleno/senior), 2 colaboradores ativos (Marcos Vieira/pagamentos/senior, Priscila Alencar/dados/pleno).
+  - Regra do email: primeiro nome + último sobrenome, minúsculas, sem acentos, separados por ponto, `@nimbus.dev` (ex. "Carla Mendes" → carla.mendes@nimbus.dev).
+
+  ## As 5 garantias (o coração do desafio)
+  1. Quem decide acesso é a política (em código), não o modelo.
+  2. Nada sensível sem o gestor: acessos sensíveis ficam pendentes até o gestor aprovar pela API; os não-sensíveis são criados enquanto isso; recusa conclui sem eles; a pendência sobrevive a reinício da API.
+  3. Cada acesso acontece uma vez só (idempotência): email 409 é seguro, github `ja_era_membro`, chat usa `Idempotency-Key`, nuvem (sem chave) usa GET-before-POST. Nenhuma chamada no registro pode ter efeito `duplicado`. "Criar repetido e limpar depois não vale."
+  4. Os 4 sistemas provisionados EM PARALELO (grafo com ramos paralelos + junção; pedido só conclui quando todos terminam).
+  5. Desligamento remove TODOS os acessos nos 4 sistemas (inclusive sensíveis), sem tocar em outros.
+
+  ## Contrato da API (correção é por ele; campos e códigos exatos)
+  - `POST /pedidos` {texto} → 201 {pedido_id, situacao, pendencia{id, tipo, mensagem}} (situacao ∈ aguardando_resposta|concluido|falhou; pendencia tipo ∈ dado_faltante|aprovacao; aprovação traz também gestor + acessos sensíveis).
+  - `POST /pedidos/{id}/respostas` {pendencia_id, resposta{texto|aprovado}} → 200 (mesmo objeto completo) | 409 (pendência inexistente nesse pedido).
+  - `GET /pedidos/{id}` → 200 {pedido_id, situacao, pendencia, pedido{tipo,pessoa,time,cargo,nivel}, acessos{criados,revogados}} | 404.
+  - `GET /pedidos/{id}/trilha` → 200 lista em ordem (horário, etapa, detalhe) | 404.
+  - Rotas com {pedido_id} respondem 404 quando o pedido não existe.
+
+  ## Fora de escopo (não implementar)
+  Interface visual; autenticação; mudança de time/cargo/nível de ativo; readmitir desligado ou admitir já-ativo; reinício no MEIO da criação de acessos (reinício só testado enquanto espera resposta humana); notificação real; dois pedidos simultâneos (avaliador abre um por vez); testes automatizados/evals/deploy.
+
+  ## Convenções do Arthur
+  - Correções/adições em projeto dev vão em branch + MR; mas este desafio exige entrega na `main` do fork (merge ao final).
+  - Respostas diretas; micro-passos; validação por evidência (rodar de verdade, nunca só alegar).
+  - LLM para código: AntiGravity (agy CLI) com modelos Gemini 4 (Neon), NÃO API Gemini direta.
+
+rules:
+  proposal:
+    - A proposal DEVE ter uma seção "Non-goals" listando o que está fora de escopo.
+  tasks:
+    - Cada tarefa é verificável por evidência (comando/verificador que a prova).
+    - Tarefas com chunk de no máximo 2h.
+
+operations:
+  apply:
+    guidance:
+      - Aplicar o apply por wave; verificar por fora (rodar serviços + verificador) após cada wave, nunca confiar no resumo do agente.
+      - Não subir servidor nem chamar modelo real durante o apply.
