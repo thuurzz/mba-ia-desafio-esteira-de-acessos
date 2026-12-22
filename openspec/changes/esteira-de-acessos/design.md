@@ -167,13 +167,25 @@ no grafo").
 
 ## Riscos / pontos a confirmar com spike
 
-- O **plumbing exato do resume** (`ctx.resume_inputs[interrupt_id]` dentro do
-  `FunctionNode` com `rerun_on_resume=True`) — confirmar com um spike antes do
-  apply completo (o mecanismo está em `_rehydration_utils._reconstruct_node_states`
-  e `_replay_interceptor`, mas a forma exata de ler a resposta dentro do nó merece
-  um teste mínimo end-to-end).
-- **Loop de `validar`** (perguntar → responder → revalidar até completo) — validar
-  que múltiplos `RequestInput` no mesmo nó com `rerun_on_resume=True` funcionam em
-  sequência (o enunciado prevê "time inexistente → pergunta de novo").
+> **Spike executado (verificado na prática, ADK 2.2.0):**
+> - **Resume funciona**: `ctx.resume_inputs` = `{interrupt_id: resposta_desempacotada}`;
+>   nó com `rerun_on_resume=True` re-roda e lê `ctx.resume_inputs[interrupt_id]`.
+>   A resposta `{"result": "dados"}` chega como `"dados"`.
+> - **Paralelismo funciona**: fan-out agenda nós como tasks `asyncio` concorrentes
+>   (3 ramos de 0.3s concluem em ~0.3s).
+> - **Roteamento funciona**: nó seta `ctx.route = "..."`; `Edge(route=...)` casa.
+> - **Restrição descoberta**: o `Workflow` exige **no máximo UM nó terminal com
+>   saída** — todos os caminhos (admissão e desligamento) devem convergir para um
+>   único `finalizar`. Um grafo com 2 terminais que produzem output lança
+>   `ValueError: multiple terminal nodes`.
+> - **`Workflow` exige `name`** (campo obrigatório do `BaseNode`).
+> - **Sessão**: `Runner(node=..., auto_create_session=True)` cria a sessão na
+>   primeira chamada; `SqliteSessionService.get_session()` devolve os eventos
+>   persistidos (a base do resume pós-reinício).
+
+- O **loop de `validar`** (perguntar → responder → revalidar até completo) — o
+  spike validou UMA pergunta; o loop de múltiplas perguntas no mesmo nó com
+  `rerun_on_resume=True` segue como ponto a exercitar no fluxo do avaliador
+  (cenário "time inexistente → pergunta de novo").
 - **Chave do modelo / cota**: usar um modelo para desenvolvimento e outro para a
   validação final, medindo latência — ver `README` do desafio ("dicas finais").
